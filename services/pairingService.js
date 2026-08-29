@@ -65,6 +65,10 @@ export const startPairing = async (phoneNumber, method = "qr", socketId) => {
                         const maxAttempts = 5;
                         let success = false;
 
+                        // Backoff delays specifically for 405 (Method Not Allowed) responses
+                        const methodNotAllowedBackoff = [2000, 4000, 8000];
+                        let methodNotAllowedRetries = 0;
+
                         while (attempts < maxAttempts && !success) {
                             attempts++;
                             try {
@@ -73,7 +77,42 @@ export const startPairing = async (phoneNumber, method = "qr", socketId) => {
 
                                 if (!sock.authState.creds.me && !sock.authState.creds.registered) {
                                     console.log(`[${sessionId}] Requesting pairing code (Attempt ${attempts})...`);
-                                    const code = await sock.requestPairingCode(phoneNumber.replace(/\D/g, ""));
+                                    console.log(`[${sessionId}] HTTP method: POST -> https://web.whatsapp.com (via Baileys requestPairingCode)`);
+
+                                    let code;
+                                    try {
+                                        code = await sock.requestPairingCode(phoneNumber.replace(/\D/g, ""));
+                                    } catch (pairErr) {
+                                        // Enhanced diagnostics for the raw pairing code request failure
+                                        console.error(`[${sessionId}] ❌ requestPairingCode threw an error.`);
+                                        console.error(`[${sessionId}] error.statusCode:`, pairErr?.output?.statusCode ?? pairErr?.statusCode);
+                                        console.error(`[${sessionId}] error.message:`, pairErr?.message);
+                                        console.error(`[${sessionId}] error.output:`, JSON.stringify(pairErr?.output));
+                                        console.error(`[${sessionId}] Full error object:`, pairErr);
+
+                                        const statusCode = pairErr?.output?.statusCode ?? pairErr?.statusCode;
+
+                                        if (statusCode === 405) {
+                                            console.error(`[${sessionId}] ⚠️  Received HTTP 405 (Method Not Allowed) from WhatsApp's pairing endpoint. This usually indicates a Baileys library/API mismatch rather than an issue with the phone number.`);
+
+                                            if (methodNotAllowedRetries < methodNotAllowedBackoff.length) {
+                                                const backoffDelay = methodNotAllowedBackoff[methodNotAllowedRetries];
+                                                methodNotAllowedRetries++;
+                                                console.warn(`[${sessionId}] 🔄 Retrying pairing code request after 405 (retry ${methodNotAllowedRetries}/${methodNotAllowedBackoff.length}), waiting ${backoffDelay}ms...`);
+                                                await delay(backoffDelay);
+                                                attempts--; // Don't count 405 retries against the main attempt budget
+                                                continue;
+                                            } else {
+                                                const err405 = new Error("WhatsApp API error (405). Please try again in 30 seconds or use QR code method instead.");
+                                                err405.output = pairErr?.output;
+                                                err405.statusCode = 405;
+                                                throw err405;
+                                            }
+                                        }
+
+                                        throw pairErr;
+                                    }
+
                                     console.log(`[${sessionId}] ✅ Pairing Code Generated: ${code}`);
                                     emitUpdateToSocket(socketId, "pairing_code", { code, sessionId });
                                     success = true;
@@ -88,10 +127,22 @@ export const startPairing = async (phoneNumber, method = "qr", socketId) => {
                             }
                         }
                     } catch (error) {
-                        console.error(`[${sessionId}] ❌ Permanent failure generating pairing code:`, error);
+                        const statusCode = error?.output?.statusCode ?? error?.statusCode;
+                        console.error(`[${sessionId}] ❌ Permanent failure generating pairing code:`);
+                        console.error(`[${sessionId}] error.statusCode:`, statusCode);
+                        console.error(`[${sessionId}] error.message:`, error?.message);
+                        console.error(`[${sessionId}] error.output:`, JSON.stringify(error?.output));
+                        console.error(`[${sessionId}] Full error object:`, error);
+
+                        let userMessage = "Neural Link Failed: Connection was closed by WhatsApp. Please ensure your number is correct and try again.";
+                        if (statusCode === 405) {
+                            userMessage = "WhatsApp API error (405). Please try again in 30 seconds or use QR code method instead.";
+                        }
+
                         emitUpdateToSocket(socketId, "pairing_error", {
-                            error: "Neural Link Failed: Connection was closed by WhatsApp. Please ensure your number is correct and try again.",
-                            sessionId
+                            error: userMessage,
+                            sessionId,
+                            statusCode
                         });
                     }
                 })();
